@@ -1,0 +1,16 @@
+services:
+  learning_base:
+    build:
+      context: .
+      additional_contexts:
+        data: ../../data/wildfire_risk_estimation
+    image: ${DOCKERHUB_USER:?Set DOCKERHUB_USER to your Docker Hub name}/learningbase_wildfire_risk_estimation
+    volumes:
+      - ai_system:/tmp
+    command:
+      - sh
+      - "-c"
+      - rm -rf /tmp/learningBase/ && cp -r /learningBase/ /tmp/
+volumes:
+  ai_system:
+    external: true
