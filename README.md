@@ -51,17 +51,24 @@ Raw satellite data is not stored in this repository because of its size.
 
 ## Repository structure
 
+The top-level structure follows the original AI-CPS repository.
+
 | Folder | Content |
 |---|---|
-| `code/` | Data preparation, ANN and OLS scripts |
-| `data/` | Prepared CSV files |
-| `documentation/` | Performance results and plots |
-| `images/` | Definitions of the Docker images |
-| `scenarios/` | Docker Compose files for applying the models |
+| `code/dataPreparation/` | Cleaning and normalization of the data |
+| `code/annModel/` | ANN scripts (*planned*) |
+| `code/olsModel/` | OLS testing routine; model creation is *planned* |
+| `code/evaluation/` | Comparison of ANN and OLS performance |
+| `data/wildfire_risk_estimation/` | Prepared CSV files (*planned*) |
+| `documentation/wildfire_risk_estimation/` | Performance results and plots (*planned*) |
+| `images/*_wildfire_risk_estimation/` | Definitions of our Docker images |
+| `scenarios/*_wildfire_risk_estimation/` | Docker Compose files for applying the models (*planned*) |
+
+The remaining folders in `code/`, `images/` and `scenarios/` come from AI-CPS and serve as templates. Its example datasets and experiment results were removed and are available in the [original repository](https://github.com/MarcusGrum/AI-CPS).
 
 ## Docker images
 
-*Planned.* The images will be published on Docker Hub, and the pull commands will be added here.
+The learning base and activation base are defined in `images/`, the other two are *planned*. All images will be published on Docker Hub, and the pull commands will be added here.
 
 | Image | Content |
 |---|---|
