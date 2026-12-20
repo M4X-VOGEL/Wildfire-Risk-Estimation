@@ -8,3 +8,6 @@ temp/
 code/logs
 code/experiments/logs
 code/messageClient/logs
+
+# ignore raw satellite data (too large for GitHub)
+data/wildfire_risk_estimation/raw/
