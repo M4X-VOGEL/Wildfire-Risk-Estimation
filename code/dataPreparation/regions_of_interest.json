@@ -1,0 +1,26 @@
+{
+  "Athens": {
+    "name": "Attica",
+    "ne": [23.38411, 38.22292],
+    "se": [23.38411, 37.92977],
+    "sw": [23.03430, 37.92977],
+    "nw": [23.03430, 38.22292],
+    "tile": "34SFH",
+    "date_start": "2026-07-01",
+    "date_end": "2026-07-22",
+    "source": "COPERNICUS/S2_SR_HARMONIZED",
+    "crs": "EPSG:4326"
+  },
+  "Madrid": {
+    "name": "Madrid",
+    "ne": [40.59036, -4.13902],
+    "se": [40.21139, -4.13902],
+    "sw": [40.21139, -5.08290],
+    "nw": [40.59036, -5.08290],
+    "tile": ["30TUK"],
+    "date_start": "2026-07-15",
+    "date_end": "2026-07-17",
+    "source": "COPERNICUS/S2_SR_HARMONIZED",
+    "crs": "EPSG:32630"
+  }
+}
