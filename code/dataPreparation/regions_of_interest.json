@@ -1,26 +1,18 @@
-{
-  "Athens": {
-    "name": "Attica",
-    "ne": [23.38411, 38.22292],
-    "se": [23.38411, 37.92977],
-    "sw": [23.03430, 37.92977],
-    "nw": [23.03430, 38.22292],
-    "tile": "34SFH",
-    "date_start": "2026-07-01",
-    "date_end": "2026-07-22",
-    "source": "COPERNICUS/S2_SR_HARMONIZED",
-    "crs": "EPSG:4326"
+[
+  {
+    "Name": "Madrid",
+    "Sentinel 2 Product": "S2A_MSIL2A_20260716T110651_N0512_R137_T30TUK_20260716T193709",
+    "Bands": ["B2","B3","B4","B8","B11","B12"],
+    "POI": [-4.489434675, 40.373859653],
+    "POI Buffer": 30000,
+    "Scale": 30
   },
-  "Madrid": {
-    "name": "Madrid",
-    "ne": [40.59036, -4.13902],
-    "se": [40.21139, -4.13902],
-    "sw": [40.21139, -5.08290],
-    "nw": [40.59036, -5.08290],
-    "tile": ["30TUK"],
-    "date_start": "2026-07-15",
-    "date_end": "2026-07-17",
-    "source": "COPERNICUS/S2_SR_HARMONIZED",
-    "crs": "EPSG:32630"
+  {
+    "Name": "Athens",
+    "Sentinel 2 Product": "S2A_MSIL2A_20260713T092041_N0512_R093_T34SFH_20260713T144117",
+    "Bands": ["B2","B3","B4","B8","B11","B12"],
+    "POI": [23.2538070, 38.1152021],
+    "POI Buffer": 30000,
+    "Scale": 30
   }
-}
+]
