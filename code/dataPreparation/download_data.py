@@ -1,33 +1,100 @@
 import os
-
 import ee
 import json
 import rasterio
 import requests
 import numpy as np
+import pandas as pd
 
-from typing import Any
 
 def init_earth_engine():
     ee.Authenticate()
     ee.Initialize(project='wildfire-risk-estimation')
 
 
-def download_individual_bands(identifier:str, bands: list, image: ee.Image, projection_info: Any, roi, output_folder: str):
+def read_params_from_file(file:str):
+    # TODO: needs documentation
+    with open(file, 'r') as f:
+        params = json.load(f)
+
+    return params
+
+
+def get_previous_5_months(fire_date:str):
+    fire_date = pd.to_datetime(fire_date)
+
+    fire_month_start = fire_date - pd.offsets.DateOffset(days=fire_date.day-1)
+
+    date_list = [[fire_month_start, fire_date]]
+
+    for i in range(0,4):
+        date_list.append([date_list[i][0] - pd.offsets.DateOffset(months=1), date_list[i][0]])
+
+    date_list = [[date_list[i][0].isoformat(), date_list[i][1].isoformat()] for i in range(len(date_list))]
+
+    return date_list[::-1]
+
+
+def s2_cloud_mask_and_pixel_correction(image: ee.Image):
+    # TODO: needs documentation, see GEE Sentinel 2 Product description.
+
+    cloud_info = image.select('QA60')
+
+    cloud_bit_mask = 1 << 10
+    cirrus_bit_mask = 1 << 11
+
+    mask = (
+        cloud_info.bitwiseAnd(cloud_bit_mask)
+        .eq(0)
+        .And(cloud_info.bitwiseAnd(cirrus_bit_mask).eq(0))
+    )
+
+    return image.updateMask(mask).divide(10000)
+
+
+def get_sentinel_2_image_and_projection(start_date:str, end_date:str, poi: ee.Geometry, max_cloud_percentage: int):
+    collection = (
+        ee.ImageCollection('COPERNICUS/S2_SR_HARMONIZED')
+        .filterDate(start=start_date, end=end_date)
+        .filterBounds(geometry=poi)
+        .filter(ee.Filter.lt(name='CLOUDY_PIXEL_PERCENTAGE', value=max_cloud_percentage))
+        .map(s2_cloud_mask_and_pixel_correction)
+    )
+
+    projection = collection.first().select('B4').projection()
+
+    image = collection.median().clip(poi)
+
+    return image, projection
+
+
+def download_individual_bands(
+        identifier:str,
+        bands: list,
+        image: ee.Image,
+        projection,
+        scale,
+        roi,
+        output_folder: str,
+):
     # TODO: needs documentation
     # TODO: needs error handling for to large files and for bad requests
 
     if not os.path.exists(output_folder):
         os.makedirs(output_folder)
 
+    proj_info = projection.atScale(meters=scale).getInfo()
+
     for band in bands:
         url = image.getDownloadUrl({
             'bands': [band],
             'region': roi,
-            'crs': projection_info['crs'],
-            'crs_transform': projection_info['transform'],
+            'crs': proj_info['crs'],
+            'crs_transform': proj_info['transform'],
             'format': 'GEO_TIFF'
         })
+
+        #TODO: Split url genenration and actual download for failsave incase a download goes bad the urls still exists
 
         response = requests.get(url)
 
@@ -45,6 +112,7 @@ def download_individual_bands(identifier:str, bands: list, image: ee.Image, proj
 def create_multiband_tiff(identifier: str, bands: list, input_folder: str, output_folder: str):
     # TODO: needs documentation
     # TODO: needs error handling
+    # TODO: band names need rework once more extra layers are done
 
     s2_band_names = {
         'B1': 'Aerosols',
@@ -59,6 +127,7 @@ def create_multiband_tiff(identifier: str, bands: list, input_folder: str, outpu
         'B9': 'Water Vapor',
         'B11': 'SWIR 1',
         'B12': 'SWIR 2',
+        'NDVI': 'NDVI'
     }
 
     input_files = [(f'{input_folder}/{identifier}_{band}.tif', s2_band_names[band]) for band in bands]
@@ -101,47 +170,8 @@ def extract_numpy_array(identifier: str, input_folder: str, output_folder: str):
         data = src.read()
 
     np.save(output_path, data)
+
     return data
-
-
-def get_product_crs(image: ee.Image, band:str):
-    # TODO: needs documentation
-
-    return image.select(band).projection().getInfo()['crs']
-
-
-def clip_image_bands(image: ee.Image, roi: ee.Geometry, bands: list):
-    # TODO: needs documentation
-
-    return image.select(bands).clip(roi)
-
-
-def get_rescaled_projection_info(crs, scale):
-    # TODO: needs documentation
-
-    return ee.Projection(crs=crs).atScale(scale).getInfo()
-
-
-
-def get_projected_roi(coords: list, crs, buffer=None):
-    # TODO: needs documentation
-    # TODO: variant for rectangles ?
-
-    point_roi = (
-        ee.Geometry.Point(coords, proj='EPSG:4326')
-        .transform(proj=crs, maxError=1)
-        .buffer(buffer)
-        .bounds()
-    )
-    return point_roi
-
-
-def read_params_from_file(file:str):
-    # TODO: needs documentation
-    with open(file, 'r') as f:
-        params = json.load(f)
-
-    return params
 
 
 def main():
@@ -150,46 +180,50 @@ def main():
     multiband_dir = '../../data/wildfire_risk_estimation/raw/multiband_tif'
     numpy_dir = '../../data/wildfire_risk_estimation/raw/numpy'
 
-    init_earth_engine()
-
     params = read_params_from_file('./regions_of_interest.json')
 
-    for entry in params:
-        identifier = entry['Name']
-        product_id = entry['Sentinel 2 Product']
-        bands = entry['Bands']
-        poi = entry['POI']
-        poi_buffer = entry['POI Buffer']
-        scale = entry['Scale']
+    init_earth_engine()
 
-        collection = (
-            ee.ImageCollection('COPERNICUS/S2_SR_HARMONIZED')
-            .filter(ee.Filter.eq(name='PRODUCT_ID', value=product_id))
-        )
+    entry = params[0]
 
-        image = collection.first()
+    identifier = entry['Name']
+    dates = get_previous_5_months(entry['Fire Date'])
+    poi = ee.Geometry.Point(entry['POI']).buffer(entry['POI Buffer']).bounds()
+    scale = entry['Scale']
 
-        crs = get_product_crs(image=image, band=bands[0])
+    # bands = ['NDVI']
+    # bands = ['B2', 'B3', 'B4']
+    # bands = ['B2', 'B3', 'B4', 'B5', 'B6', 'B7', 'B8', 'B8A', 'B9', 'B11', 'B12', 'NDVI']
+    bands = ['B4', 'B8', 'NDVI']
+    max_cloud_percentage = 20
 
-        roi = get_projected_roi(coords=poi, crs=crs, buffer=poi_buffer)
+    sentinel_bands, sentinel_projection = get_sentinel_2_image_and_projection(
+        start_date=dates[-1][0],
+        end_date=dates[-1][1],
+        poi=poi,
+        max_cloud_percentage=max_cloud_percentage
+    )
 
-        clipped_image = clip_image_bands(image=image, roi=roi, bands=bands)
+    ndvi = sentinel_bands.normalizedDifference(['B8','B4']).rename('NDVI')
+    image = sentinel_bands.addBands(ndvi)
 
-        projection_info = get_rescaled_projection_info(crs=crs, scale=scale)
+    download_individual_bands(
+        identifier=identifier,
+        bands=bands,
+        image=image,
+        projection=sentinel_projection,
+        scale=scale,
+        roi=poi,
+        output_folder=single_band_dir
+    )
 
-        download_individual_bands(
-            identifier=identifier,
-            bands=bands,
-            image=clipped_image,
-            projection_info=projection_info,
-            roi=roi,
-            output_folder=single_band_dir
-        )
+    create_multiband_tiff(identifier=identifier, bands=bands, input_folder=single_band_dir, output_folder=multiband_dir)
 
-        create_multiband_tiff(identifier=identifier, bands=bands, input_folder=single_band_dir, output_folder=multiband_dir)
+    extract_numpy_array(identifier=identifier, input_folder=multiband_dir, output_folder=numpy_dir)
 
-        extract_numpy_array(identifier=identifier, input_folder=multiband_dir, output_folder=numpy_dir)
     return
+
+
 
 if __name__ == '__main__':
     main()

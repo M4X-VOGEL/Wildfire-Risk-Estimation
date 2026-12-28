@@ -1,18 +1,9 @@
 [
   {
-    "Name": "Madrid",
-    "Sentinel 2 Product": "S2A_MSIL2A_20260716T110651_N0512_R137_T30TUK_20260716T193709",
-    "Bands": ["B2","B3","B4","B8","B11","B12"],
-    "POI": [-4.489434675, 40.373859653],
-    "POI Buffer": 30000,
-    "Scale": 30
-  },
-  {
     "Name": "Athens",
-    "Sentinel 2 Product": "S2A_MSIL2A_20260713T092041_N0512_R093_T34SFH_20260713T144117",
-    "Bands": ["B2","B3","B4","B8","B11","B12"],
+    "Fire Date": "2026-07-31",
     "POI": [23.2538070, 38.1152021],
-    "POI Buffer": 30000,
+    "POI Buffer": 20000,
     "Scale": 30
   }
 ]
