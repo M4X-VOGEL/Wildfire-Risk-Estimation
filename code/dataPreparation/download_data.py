@@ -8,26 +8,32 @@ import pandas as pd
 
 
 def init_earth_engine():
+    # TODO: needs error handling
+    # TODO: needs documentation
     ee.Authenticate()
     ee.Initialize(project='wildfire-risk-estimation')
+    return
 
 
 def read_params_from_file(file:str):
     # TODO: needs documentation
+    # TODO: needs error handling
     with open(file, 'r') as f:
         params = json.load(f)
 
     return params
 
 
-def get_previous_5_months(fire_date:str):
+def get_previous_months(fire_date:str, months: int):
+    # TODO: needs documentation
+    # TODO: needs error handling
     fire_date = pd.to_datetime(fire_date)
 
     fire_month_start = fire_date - pd.offsets.DateOffset(days=fire_date.day-1)
 
     date_list = [[fire_month_start, fire_date]]
 
-    for i in range(0,4):
+    for i in range(0,months-1):
         date_list.append([date_list[i][0] - pd.offsets.DateOffset(months=1), date_list[i][0]])
 
     date_list = [[date_list[i][0].isoformat(), date_list[i][1].isoformat()] for i in range(len(date_list))]
@@ -37,7 +43,6 @@ def get_previous_5_months(fire_date:str):
 
 def s2_cloud_mask_and_pixel_correction(image: ee.Image):
     # TODO: needs documentation, see GEE Sentinel 2 Product description.
-
     cloud_info = image.select('QA60')
 
     cloud_bit_mask = 1 << 10
@@ -52,7 +57,9 @@ def s2_cloud_mask_and_pixel_correction(image: ee.Image):
     return image.updateMask(mask).divide(10000)
 
 
-def get_sentinel_2_image_and_projection(start_date:str, end_date:str, poi: ee.Geometry, max_cloud_percentage: int):
+def get_sentinel_2_image(start_date:str, end_date:str, poi: ee.Geometry, max_cloud_percentage: int):
+    # TODO: needs documentation
+    # TODO: needs error handling
     collection = (
         ee.ImageCollection('COPERNICUS/S2_SR_HARMONIZED')
         .filterDate(start=start_date, end=end_date)
@@ -61,60 +68,103 @@ def get_sentinel_2_image_and_projection(start_date:str, end_date:str, poi: ee.Ge
         .map(s2_cloud_mask_and_pixel_correction)
     )
 
-    projection = collection.first().select('B4').projection()
-
     image = collection.median().clip(poi)
 
-    return image, projection
+    return image
 
 
-def download_individual_bands(
-        identifier:str,
-        bands: list,
-        image: ee.Image,
-        projection,
-        scale,
-        roi,
-        output_folder: str,
-):
+def get_sentinel_2_related_bands(poi: ee.Geometry, max_cloud_percentage: int, dates: list):
+    # TODO: needs documentation
+    # TODO: needs error handling
+    sentinel_bands = get_sentinel_2_image(
+        start_date=dates[-1][0],
+        end_date=dates[-1][1],
+        poi=poi,
+        max_cloud_percentage=max_cloud_percentage
+    )
+
+    ndvi = sentinel_bands.normalizedDifference(['B8', 'B4']).rename('NDVI')
+    ndwi = sentinel_bands.normalizedDifference(['B3', 'B8']).rename('NDWI')
+
+    new_bands = ee.Image([ndvi, ndwi])
+    image = sentinel_bands.addBands(srcImg=new_bands, overwrite=True)
+
+    return image
+
+
+def get_download_urls(identifier:str, bands: list, image: ee.Image, scale, roi, single_band_folder: str):
     # TODO: needs documentation
     # TODO: needs error handling for to large files and for bad requests
+    if not os.path.exists(single_band_folder):
+        os.makedirs(single_band_folder)
 
-    if not os.path.exists(output_folder):
-        os.makedirs(output_folder)
+    proj_info = image.select('B4').projection().atScale(meters=scale).getInfo()
 
-    proj_info = projection.atScale(meters=scale).getInfo()
-
-    for band in bands:
-        url = image.getDownloadUrl({
+    urls = [
+        image.getDownloadUrl({
             'bands': [band],
             'region': roi,
             'crs': proj_info['crs'],
             'crs_transform': proj_info['transform'],
             'format': 'GEO_TIFF'
         })
+        for band in bands
+    ]
 
-        #TODO: Split url genenration and actual download for failsave incase a download goes bad the urls still exists
+    ids = [f'{identifier}_{band}' for band in bands]
+    latest_update = [pd.Timestamp.now().strftime('%Y-%m-%d %X')]*len(bands)
 
-        response = requests.get(url)
+    if os.path.exists(f'{single_band_folder}/URL_List.csv'):
+        existing_df = pd.read_csv(f'{single_band_folder}/URL_List.csv')
+    else:
+        existing_df = pd.DataFrame(columns=['identifier', 'LatestUpdate', 'URLs'])
+
+    new_df = pd.DataFrame({'identifier': ids, 'LatestUpdate': latest_update, 'URLs': urls})
+
+    df = pd.concat([existing_df, new_df], ignore_index=True)
+
+    df['LatestUpdate'] = pd.to_datetime(df['LatestUpdate'])
+
+    df = (
+        df.sort_values(by=['LatestUpdate'])
+        .drop_duplicates(subset=['identifier'], keep='last')
+        .reset_index(drop=True)
+    )
+
+    df.to_csv(f'{single_band_folder}/URL_List.csv', index=False)
+    return
+
+
+def download_single_band_tif(single_band_folder: str):
+    # TODO: needs documentation
+    # TODO: needs Error handling
+    if not os.path.exists(single_band_folder):
+        raise ValueError('Single band folder does not exist!')
+    if not os.path.exists(f'{single_band_folder}/URL_List.csv'):
+        raise ValueError('URL_List.csv does not exist!')
+
+    df = pd.read_csv(f'{single_band_folder}/URL_List.csv')
+
+    for row in df.itertuples(index=False):
+
+        response = requests.get(str(row.URLs))
 
         if response.status_code != 200:
-            print(f'download failed for {band}!')
+            print(f'download failed for {row.identifier}!')
             print(response.text)
             response.raise_for_status()
 
-        output_path = f'{output_folder}/{identifier}_{band}.tif'
+        output_path = f'{single_band_folder}/{row.identifier}.tif'
+
         with open(output_path, 'wb') as file:
             file.write(response.content)
     return
 
 
-def create_multiband_tiff(identifier: str, bands: list, input_folder: str, output_folder: str):
+def create_multiband_tiff(identifier: str, bands: list, single_band_folder: str, multiband_folder: str):
     # TODO: needs documentation
     # TODO: needs error handling
-    # TODO: band names need rework once more extra layers are done
-
-    s2_band_names = {
+    sentinel_2_translator = {
         'B1': 'Aerosols',
         'B2': 'Blue',
         'B3': 'Green',
@@ -127,17 +177,17 @@ def create_multiband_tiff(identifier: str, bands: list, input_folder: str, outpu
         'B9': 'Water Vapor',
         'B11': 'SWIR 1',
         'B12': 'SWIR 2',
-        'NDVI': 'NDVI'
     }
 
-    input_files = [(f'{input_folder}/{identifier}_{band}.tif', s2_band_names[band]) for band in bands]
+    band_names = [sentinel_2_translator[name] if name in sentinel_2_translator else name for name in bands]
 
-    output_path = f'{output_folder}/{identifier}_multiband.tif'
+    input_files = [(f'{single_band_folder}/{identifier}_{bands[i]}.tif', band_names[i]) for i in range(len(bands))]
+    output_path = f'{multiband_folder}/{identifier}_multiband.tif'
 
-    if not os.path.exists(input_folder):
-        os.makedirs(input_folder)
-    if not os.path.exists(output_folder):
-        os.makedirs(output_folder)
+    if not os.path.exists(single_band_folder):
+        raise ValueError('Single Band folder does not exist!')
+    if not os.path.exists(multiband_folder):
+        os.makedirs(multiband_folder)
 
     with rasterio.open(input_files[0][0]) as src0:
         profile = src0.profile.copy()
@@ -154,17 +204,17 @@ def create_multiband_tiff(identifier: str, bands: list, input_folder: str, outpu
     return
 
 
-def extract_numpy_array(identifier: str, input_folder: str, output_folder: str):
+def extract_numpy_array(identifier: str, multiband_folder: str, numpy_folder: str):
     # TODO: needs documentation
     # TODO: needs error handling
 
-    input_path = f'{input_folder}/{identifier}_multiband.tif'
-    output_path = f'{output_folder}/{identifier}_data_cube.npy'
+    input_path = f'{multiband_folder}/{identifier}_multiband.tif'
+    output_path = f'{numpy_folder}/{identifier}_data_cube.npy'
 
-    if not os.path.exists(input_folder):
-        os.makedirs(input_folder)
-    if not os.path.exists(output_folder):
-        os.makedirs(output_folder)
+    if not os.path.exists(multiband_folder):
+        raise ValueError('Multiband folder does not exist!')
+    if not os.path.exists(numpy_folder):
+        os.makedirs(numpy_folder)
 
     with rasterio.open(input_path) as src:
         data = src.read()
@@ -187,39 +237,50 @@ def main():
     entry = params[0]
 
     identifier = entry['Name']
-    dates = get_previous_5_months(entry['Fire Date'])
+    fire_date = entry['Fire Date']
     poi = ee.Geometry.Point(entry['POI']).buffer(entry['POI Buffer']).bounds()
     scale = entry['Scale']
 
-    # bands = ['NDVI']
-    # bands = ['B2', 'B3', 'B4']
-    # bands = ['B2', 'B3', 'B4', 'B5', 'B6', 'B7', 'B8', 'B8A', 'B9', 'B11', 'B12', 'NDVI']
-    bands = ['B4', 'B8', 'NDVI']
+    bands = ['B2', 'B3', 'B4']
+    # bands = ['B2', 'B3', 'B4', 'B5', 'B6', 'B7', 'B8', 'B8A', 'B9', 'B11', 'B12', 'NDVI', 'NDWI']
     max_cloud_percentage = 20
 
-    sentinel_bands, sentinel_projection = get_sentinel_2_image_and_projection(
-        start_date=dates[-1][0],
-        end_date=dates[-1][1],
-        poi=poi,
-        max_cloud_percentage=max_cloud_percentage
+    dates = get_previous_months(
+        fire_date=fire_date,
+        months=5
     )
 
-    ndvi = sentinel_bands.normalizedDifference(['B8','B4']).rename('NDVI')
-    image = sentinel_bands.addBands(ndvi)
+    image = get_sentinel_2_related_bands(
+        poi=poi,
+        max_cloud_percentage=max_cloud_percentage,
+        dates=dates
+    )
 
-    download_individual_bands(
+    get_download_urls(
         identifier=identifier,
         bands=bands,
         image=image,
-        projection=sentinel_projection,
         scale=scale,
         roi=poi,
-        output_folder=single_band_dir
+        single_band_folder=single_band_dir
     )
 
-    create_multiband_tiff(identifier=identifier, bands=bands, input_folder=single_band_dir, output_folder=multiband_dir)
+    download_single_band_tif(
+        single_band_folder=single_band_dir
+    )
 
-    extract_numpy_array(identifier=identifier, input_folder=multiband_dir, output_folder=numpy_dir)
+    create_multiband_tiff(
+        identifier=identifier,
+        bands=bands,
+        single_band_folder=single_band_dir,
+        multiband_folder=multiband_dir
+    )
+
+    extract_numpy_array(
+        identifier=identifier,
+        multiband_folder=multiband_dir,
+        numpy_folder=numpy_dir
+    )
 
     return
 
