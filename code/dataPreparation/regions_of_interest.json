@@ -1,14 +1,14 @@
 [
   {
-    "NAME": "Athens",
-    "LATITUDE": 38.15,
-    "LONGITUDE": 23.25,
-    "SCALE": 1000
+    "name": "Athens",
+    "latitude": 38.15,
+    "longitude": 23.25,
+    "scale": 1000
   },
   {
-    "NAME": "Madrid",
-    "LATITUDE": 40.40,
-    "LONGITUDE": -4.5,
-    "SCALE": 1000
+    "name": "Madrid",
+    "latitude": 40.40,
+    "longitude": -4.5,
+    "scale": 1000
   }
 ]

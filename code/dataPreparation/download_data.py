@@ -1,6 +1,5 @@
 import os
 import ee
-import json
 import httpx
 import asyncio
 import rasterio
@@ -9,7 +8,6 @@ import numpy as np
 import pandas as pd
 import geopandas as gpd
 
-from shapely.geometry import Point
 from rasterio.features import rasterize
 from effis_client import fetch_perimeters, MODIS_LAYER, EFFIS_WFS_URL
 
@@ -26,30 +24,43 @@ def init_earth_engine():
     return
 
 
-def read_params_from_file(file:str):
+def get_region_info_from_file(file:str):
     # TODO: needs documentation
     # TODO: needs error handling
-    with open(file, 'r') as f:
-        params = json.load(f)
+    df = pd.read_json(file)
 
-    return params
+    gdf = gpd.GeoDataFrame(
+        df[['name', 'scale']],
+        geometry=gpd.points_from_xy(df.longitude, df.latitude),
+        crs='EPSG:4326'
+    ).rename_geometry('poi')
+
+    return gdf
 
 
-def get_previous_months(fire_date:str, months: int):
+def get_monthly_intervals(regions:gpd.GeoDataFrame, months: int):
     # TODO: needs documentation
     # TODO: needs error handling
-    fire_date = pd.to_datetime(fire_date)
+    fire_dates = regions.fire_date
 
-    fire_month_start = fire_date - pd.offsets.DateOffset(days=fire_date.day-1)
+    monthly_list = []
 
-    date_list = [[fire_month_start, fire_date]]
+    for fire_date in fire_dates:
+        fire_date = fire_date.replace(hour=0, minute=0, second=0, microsecond=0)
 
-    for i in range(0,months-1):
-        date_list.append([date_list[i][0] - pd.offsets.DateOffset(months=1), date_list[i][0]])
+        fire_month_start = fire_date - pd.offsets.DateOffset(days=fire_date.day-1)
 
-    date_list = [[date_list[i][0].isoformat(), date_list[i][1].isoformat()] for i in range(len(date_list))]
+        date_list = [[fire_month_start, fire_date]]
 
-    return date_list[::-1]
+        for i in range(0,months-1):
+            date_list.append([date_list[i][0] - pd.offsets.DateOffset(months=1), date_list[i][0]])
+
+        date_list = [[date_list[i][0].isoformat(), date_list[i][1].isoformat()] for i in range(len(date_list))]
+
+        monthly_list.append(date_list[::-1])
+
+    regions['monthly_intervals'] = monthly_list
+    return
 
 ##############
 # Sentinel 2 #
@@ -87,23 +98,32 @@ def get_sentinel_2_image(start_date:str, end_date:str, roi: ee.Geometry, max_clo
     return image
 
 
-def get_sentinel_2_related_bands(roi: ee.Geometry, max_cloud_percentage: int, dates: list):
+def create_sentinel_dependent_image(regions: gpd.GeoDataFrame):
     # TODO: needs documentation
     # TODO: needs error handling
-    sentinel_bands = get_sentinel_2_image(
-        start_date=dates[-1][0],
-        end_date=dates[-1][1],
-        roi=roi,
-        max_cloud_percentage=max_cloud_percentage
-    )
+    max_cloud_percentage = 20
 
-    ndvi = sentinel_bands.normalizedDifference(['B8', 'B4']).rename('NDVI')
-    ndwi = sentinel_bands.normalizedDifference(['B3', 'B8']).rename('NDWI')
+    image_list = []
 
-    new_bands = ee.Image([ndvi, ndwi])
-    image = sentinel_bands.addBands(srcImg=new_bands, overwrite=True)
+    # TODO: needs inner loop for each date range in regions.monthly_intervals
+    for region in regions.itertuples(index=False):
+        sentinel_bands = get_sentinel_2_image(
+            start_date=region.monthly_intervals[-1][0],
+            end_date=region.monthly_intervals[-1][1],
+            roi=region.roi,
+            max_cloud_percentage=max_cloud_percentage
+        )
 
-    return image
+        ndvi = sentinel_bands.normalizedDifference(['B8', 'B4']).rename('NDVI')
+        ndwi = sentinel_bands.normalizedDifference(['B3', 'B8']).rename('NDWI')
+
+        new_bands = ee.Image([ndvi, ndwi])
+        image = sentinel_bands.addBands(srcImg=new_bands, overwrite=True)
+
+        image_list.append(image)
+
+    regions['image'] = image_list
+    return
 
 #########
 # EFFIS #
@@ -134,53 +154,79 @@ async def download_burned_area_shapes(effis_folder: str, bbox: tuple, start_date
     return
 
 
-def find_poi_burned_area_polygon(effis_folder: str, poi: Point):
+def get_poi_polygon_info(effis_folder: str, regions: gpd.GeoDataFrame):
     # TODO: needs documentation
     # TODO: needs error handling
     if not os.path.exists(effis_folder):
         raise ValueError('Effis folder does not exist!')
 
-    gdf = gpd.read_file(f'{effis_folder}/burned_areas.gpkg')
+    burned_areas = gpd.read_file(f'{effis_folder}/burned_areas.gpkg')
 
-    matches = gdf[gdf.geometry.contains(poi)]
+    burned_areas = burned_areas[
+        ['FIREDATE', 'geometry']
+    ].rename(columns={'FIREDATE': 'fire_date'}).to_crs(regions.crs)
 
-    if matches.empty:
-        raise ValueError('No burned area polygon at POI!')
+    matches = gpd.sjoin(
+        regions[['poi']],
+        burned_areas,
+        how='left',
+        predicate='within'
+    )
 
-    return matches.iloc[0]
+    counts = matches.groupby(level=0)['index_right'].count()
+    missing = counts[counts == 0].index.tolist()
+
+    if missing:
+        areas = regions.loc[missing, 'name'].tolist()
+        raise ValueError(f'No burned area polygon at POIs {areas}!')
+
+    first_matches = matches[~matches.index.duplicated(keep='first')]
+
+    regions['fire_date'] = pd.to_datetime(first_matches['fire_date'])
+    regions['polygon'] = gpd.GeoSeries(
+        [
+            burned_areas.geometry.iloc[int(idx)]
+            for idx in first_matches['index_right']
+        ],
+        crs=regions.crs
+    )
+    regions.set_geometry('polygon', inplace=True)
+
+    roi_list = [
+        ee.Geometry.Rectangle(region.polygon.bounds)
+        for region in regions.itertuples(index=False)
+    ]
+    regions['roi'] = roi_list
+
+    return
 
 
-def get_polygon_bbox(polygon: pd.Series):
-    # TODO: needs documentation
-    # TODO: needs error handling
-    return polygon.geometry.bounds
-
-
-def rasterize_burned_areas(identifier: str, polygon: pd.Series, single_band_folder: str):
+def rasterize_burned_areas(regions: gpd.GeoDataFrame, single_band_folder: str):
     # TODO: needs documentation
     # TODO: needs error handling
     if not os.path.exists(single_band_folder):
         raise ValueError('Single Band folder does not exist!')
 
-    with rasterio.open(f'{single_band_folder}/{identifier}_B2.tif') as src:
-        burned_area = rasterize(
-            shapes=[(polygon.geometry,1)],
-            out_shape=src.shape,
-            transform=src.transform,
-            fill=0,
-            dtype='uint8'
-        )
+    for region in regions.itertuples(index=False):
+        with rasterio.open(f'{single_band_folder}/{region.name}_B2.tif') as src:
+            burned_area = rasterize(
+                shapes=[(region.polygon,1)],
+                out_shape=src.shape,
+                transform=src.transform,
+                fill=0,
+                dtype='uint8'
+            )
 
-        profile = src.profile.copy()
-        profile.update(
-            count=1,
-            dtype='uint8',
-            nodata=None,
-        )
+            profile = src.profile.copy()
+            profile.update(
+                count=1,
+                dtype='uint8',
+                nodata=None,
+            )
 
-        with rasterio.open(f'{single_band_folder}/{identifier}_BURNED.tif', 'w', **profile) as dst:
-            dst.write(burned_area, 1)
-
+            with rasterio.open(f'{single_band_folder}/{region.name}_BURNED.tif', 'w', **profile) as dst:
+                dst.write(burned_area, 1)
+        region.bands.insert(0, 'BURNED')
     return
 
 
@@ -188,36 +234,49 @@ def rasterize_burned_areas(identifier: str, polygon: pd.Series, single_band_fold
 # .TIF Management #
 ###################
 
-def get_download_urls(identifier:str, bands: list, image: ee.Image, scale, roi, single_band_folder: str):
+def get_download_urls(regions:gpd.GeoDataFrame, single_band_folder: str):
     # TODO: needs documentation
     # TODO: needs error handling for to large files and for bad requests
-    if not os.path.exists(single_band_folder):
-        os.makedirs(single_band_folder)
+    os.makedirs(single_band_folder, exist_ok=True)
+    csv_path = f'{single_band_folder}/URL_List.csv'
 
-    proj_info = image.select('B4').projection().atScale(meters=scale).getInfo()
-
-    urls = [
-        image.getDownloadUrl({
-            'bands': [band],
-            'region': roi,
-            'crs': proj_info['crs'],
-            'crs_transform': proj_info['transform'],
-            'format': 'GEO_TIFF'
-        })
-        for band in bands
-    ]
-
-    ids = [f'{identifier}_{band}' for band in bands]
-    latest_update = [pd.Timestamp.now().strftime('%Y-%m-%d %X')]*len(bands)
-
-    if os.path.exists(f'{single_band_folder}/URL_List.csv'):
-        existing_df = pd.read_csv(f'{single_band_folder}/URL_List.csv')
+    if os.path.exists(csv_path):
+        existing_df = pd.read_csv(csv_path)
     else:
         existing_df = pd.DataFrame(columns=['identifier', 'LatestUpdate', 'URLs'])
 
-    new_df = pd.DataFrame({'identifier': ids, 'LatestUpdate': latest_update, 'URLs': urls})
+    new_dfs = []
 
-    df = pd.concat([existing_df, new_df], ignore_index=True)
+    for region in regions.itertuples(index=False):
+
+        proj_info = (
+            region.image.select('B2').projection()
+            .atScale(meters=region.scale).getInfo()
+        )
+
+        urls = [
+            region.image.getDownloadUrl({
+                'bands': [band],
+                'region': region.roi,
+                'crs': proj_info['crs'],
+                'crs_transform': proj_info['transform'],
+                'format': 'GEO_TIFF'
+            })
+            for band in region.bands
+        ]
+
+        ids = [f'{region.name}_{band}' for band in region.bands]
+        latest_update = [pd.Timestamp.now().strftime('%Y-%m-%d %X')]*len(region.bands)
+
+        new_dfs.append(
+            pd.DataFrame({
+                'identifier': ids,
+                'LatestUpdate': latest_update,
+                'URLs': urls
+            })
+        )
+
+    df = pd.concat([existing_df, *new_dfs], ignore_index=True)
 
     df['LatestUpdate'] = pd.to_datetime(df['LatestUpdate'])
 
@@ -227,7 +286,7 @@ def get_download_urls(identifier:str, bands: list, image: ee.Image, scale, roi, 
         .reset_index(drop=True)
     )
 
-    df.to_csv(f'{single_band_folder}/URL_List.csv', index=False)
+    df.to_csv(csv_path, index=False)
     return
 
 
@@ -257,7 +316,7 @@ def download_single_band_tif(single_band_folder: str):
     return
 
 
-def create_multiband_tiff(identifier: str, bands: list, single_band_folder: str, multiband_folder: str):
+def create_multiband_tiff(regions: gpd.GeoDataFrame, single_band_folder: str, multiband_folder: str):
     # TODO: needs documentation
     # TODO: needs error handling
     sentinel_2_translator = {
@@ -275,49 +334,57 @@ def create_multiband_tiff(identifier: str, bands: list, single_band_folder: str,
         'B12': 'SWIR 2',
     }
 
-    band_names = [sentinel_2_translator[name] if name in sentinel_2_translator else name for name in bands]
+    for region in regions.itertuples(index=False):
+        band_names = [
+            sentinel_2_translator[name] if name in sentinel_2_translator else name
+            for name in region.bands
+        ]
 
-    input_files = [(f'{single_band_folder}/{identifier}_{bands[i]}.tif', band_names[i]) for i in range(len(bands))]
-    output_path = f'{multiband_folder}/{identifier}_multiband.tif'
+        input_files = [
+            (f'{single_band_folder}/{region.name}_{region.bands[i]}.tif', band_names[i])
+            for i in range(len(region.bands))
+        ]
+        output_path = f'{multiband_folder}/{region.name}_multiband.tif'
 
-    if not os.path.exists(single_band_folder):
-        raise ValueError('Single Band folder does not exist!')
-    if not os.path.exists(multiband_folder):
-        os.makedirs(multiband_folder)
+        if not os.path.exists(single_band_folder):
+            raise ValueError('Single Band folder does not exist!')
+        if not os.path.exists(multiband_folder):
+            os.makedirs(multiband_folder)
 
-    with rasterio.open(input_files[1][0]) as src0:
-        profile = src0.profile.copy()
+        with rasterio.open(input_files[1][0]) as src0:
+            profile = src0.profile.copy()
 
-        profile.update(driver='GTiff', count=len(input_files))
+            profile.update(driver='GTiff', count=len(input_files))
 
-        with rasterio.open(output_path, 'w', **profile) as dst:
-            for i, (band_file, band_name) in enumerate(input_files, start=1):
-                with rasterio.open(band_file) as src:
-                    assert src.width == src0.width
-                    assert src.height == src0.height
-                    dst.write(src.read(1), i)
-                dst.set_band_description(i, band_name)
+            with rasterio.open(output_path, 'w', **profile) as dst:
+                for i, (band_file, band_name) in enumerate(input_files, start=1):
+                    with rasterio.open(band_file) as src:
+                        assert src.width == src0.width
+                        assert src.height == src0.height
+                        dst.write(src.read(1), i)
+                    dst.set_band_description(i, band_name)
     return
 
 
-def extract_numpy_array(identifier: str, multiband_folder: str, numpy_folder: str):
+def extract_numpy_array(regions: gpd.GeoDataFrame, multiband_folder: str, numpy_folder: str):
     # TODO: needs documentation
     # TODO: needs error handling
 
-    input_path = f'{multiband_folder}/{identifier}_multiband.tif'
-    output_path = f'{numpy_folder}/{identifier}_data_cube.npy'
+    for region in regions.itertuples(index=False):
+        input_path = f'{multiband_folder}/{region.name}_multiband.tif'
+        output_path = f'{numpy_folder}/{region.name}_data_cube.npy'
 
-    if not os.path.exists(multiband_folder):
-        raise ValueError('Multiband folder does not exist!')
-    if not os.path.exists(numpy_folder):
-        os.makedirs(numpy_folder)
+        if not os.path.exists(multiband_folder):
+            raise ValueError('Multiband folder does not exist!')
+        if not os.path.exists(numpy_folder):
+            os.makedirs(numpy_folder)
 
-    with rasterio.open(input_path) as src:
-        data = src.read()
+        with rasterio.open(input_path) as src:
+            data = src.read()
 
-    np.save(output_path, data)
+        np.save(output_path, data)
 
-    return data
+    return
 
 ########
 # Main #
@@ -334,6 +401,11 @@ def main():
     numpy_dir = '../../data/wildfire_risk_estimation/raw/numpy'
     effis_dir = '../../data/wildfire_risk_estimation/effis'
 
+    ##### bands to get TIFs and NumPy data for #####
+    bands = ['B2', 'B3', 'B4', 'NDVI']
+    ## currently available bands #####
+    ## ['B2', 'B3', 'B4', 'B5', 'B6', 'B7', 'B8', 'B8A', 'B9', 'B11', 'B12', 'NDVI', 'NDWI']
+
     ##### EFFIS SETUP #####
 
     effis_bbox = (-10, 35, 30, 60)  # West, South, East, North
@@ -349,50 +421,32 @@ def main():
             )
         )
 
-    ##### GOOGLE EARTH ENGINE STUFF
+    ##### Processing #####
 
     init_earth_engine()
 
-    regions = read_params_from_file(regions_of_interest_file)
+    regions = get_region_info_from_file(regions_of_interest_file)
+    regions['bands'] = [bands.copy() for _ in range(len(regions))]
 
-    region = regions[0]
-
-    identifier = region['NAME']
-    poi = Point(region['LONGITUDE'], region['LATITUDE'])
-    scale = region['SCALE']
-
-    bands = ['B2', 'B3', 'B4']
-    # bands = ['B2', 'B3', 'B4', 'B5', 'B6', 'B7', 'B8', 'B8A', 'B9', 'B11', 'B12', 'NDVI', 'NDWI']
-    max_cloud_percentage = 20
-
-    poi_polygon = find_poi_burned_area_polygon(
+    # TODO: Might have to check if more polygons (within a time frame are in the bbox of the selected polygon
+    # TODO: and then merge them together, see the Madrid Problem
+    get_poi_polygon_info(
         effis_folder=effis_dir,
-        poi=poi,
+        regions=regions,
     )
 
-    fire_date = poi_polygon['FIREDATE']
-
-    roi = ee.Geometry.Rectangle(
-        coords=get_polygon_bbox(poi_polygon)
-    )
-
-    dates = get_previous_months(
-        fire_date=fire_date,
+    get_monthly_intervals(
+        regions=regions,
         months=5
     )
 
-    image = get_sentinel_2_related_bands(
-        roi=roi,
-        max_cloud_percentage=max_cloud_percentage,
-        dates=dates # TODO: this currently uses only the final month
+    # TODO: still uses only the last month before the fire
+    create_sentinel_dependent_image(
+        regions=regions,
     )
 
     get_download_urls(
-        identifier=identifier,
-        bands=bands,
-        image=image,
-        scale=scale,
-        roi=roi,
+        regions=regions,
         single_band_folder=single_band_dir
     )
 
@@ -401,22 +455,18 @@ def main():
     )
 
     rasterize_burned_areas(
-        identifier=identifier,
-        polygon=poi_polygon,
+        regions=regions,
         single_band_folder=single_band_dir,
     )
 
-    bands.insert(0,'BURNED')
-
     create_multiband_tiff(
-        identifier=identifier,
-        bands=bands,
+        regions=regions,
         single_band_folder=single_band_dir,
         multiband_folder=multiband_dir
     )
 
     extract_numpy_array(
-        identifier=identifier,
+        regions=regions,
         multiband_folder=multiband_dir,
         numpy_folder=numpy_dir
     )
