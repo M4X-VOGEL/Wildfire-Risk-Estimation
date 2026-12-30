@@ -1,11 +1,22 @@
 import os
 import ee
 import json
+import httpx
+import asyncio
 import rasterio
 import requests
 import numpy as np
 import pandas as pd
+import geopandas as gpd
 
+from shapely.geometry import Point
+from rasterio.features import rasterize
+from effis_client import fetch_perimeters, MODIS_LAYER, EFFIS_WFS_URL
+
+
+#############
+# Utilities #
+#############
 
 def init_earth_engine():
     # TODO: needs error handling
@@ -40,6 +51,9 @@ def get_previous_months(fire_date:str, months: int):
 
     return date_list[::-1]
 
+##############
+# Sentinel 2 #
+##############
 
 def s2_cloud_mask_and_pixel_correction(image: ee.Image):
     # TODO: needs documentation, see GEE Sentinel 2 Product description.
@@ -57,29 +71,29 @@ def s2_cloud_mask_and_pixel_correction(image: ee.Image):
     return image.updateMask(mask).divide(10000)
 
 
-def get_sentinel_2_image(start_date:str, end_date:str, poi: ee.Geometry, max_cloud_percentage: int):
+def get_sentinel_2_image(start_date:str, end_date:str, roi: ee.Geometry, max_cloud_percentage: int):
     # TODO: needs documentation
     # TODO: needs error handling
     collection = (
         ee.ImageCollection('COPERNICUS/S2_SR_HARMONIZED')
         .filterDate(start=start_date, end=end_date)
-        .filterBounds(geometry=poi)
+        .filterBounds(geometry=roi)
         .filter(ee.Filter.lt(name='CLOUDY_PIXEL_PERCENTAGE', value=max_cloud_percentage))
         .map(s2_cloud_mask_and_pixel_correction)
     )
 
-    image = collection.median().clip(poi)
+    image = collection.median().clip(roi)
 
     return image
 
 
-def get_sentinel_2_related_bands(poi: ee.Geometry, max_cloud_percentage: int, dates: list):
+def get_sentinel_2_related_bands(roi: ee.Geometry, max_cloud_percentage: int, dates: list):
     # TODO: needs documentation
     # TODO: needs error handling
     sentinel_bands = get_sentinel_2_image(
         start_date=dates[-1][0],
         end_date=dates[-1][1],
-        poi=poi,
+        roi=roi,
         max_cloud_percentage=max_cloud_percentage
     )
 
@@ -91,6 +105,88 @@ def get_sentinel_2_related_bands(poi: ee.Geometry, max_cloud_percentage: int, da
 
     return image
 
+#########
+# EFFIS #
+#########
+
+async def download_burned_area_shapes(effis_folder: str, bbox: tuple, start_date: str, end_date: str):
+    # TODO: needs documentation
+    # TODO: needs error handling
+    if not os.path.exists(effis_folder):
+        os.makedirs(effis_folder)
+
+    timeout = httpx.Timeout(
+        timeout=120,
+        connect=15,
+    )
+
+    async with httpx.AsyncClient(timeout=timeout) as client:
+        burned_areas = await fetch_perimeters(
+            client=client,
+            bbox=bbox,
+            start=pd.to_datetime(start_date).date(),
+            end=pd.to_datetime(end_date).date(),
+            url=EFFIS_WFS_URL,
+            layer=MODIS_LAYER
+        )
+        gdf = gpd.GeoDataFrame.from_features(features=burned_areas.features, crs='EPSG:4326')
+        gdf.to_file(filename=f'{effis_folder}/burned_areas.gpkg', driver='GPKG')
+    return
+
+
+def find_poi_burned_area_polygon(effis_folder: str, poi: Point):
+    # TODO: needs documentation
+    # TODO: needs error handling
+    if not os.path.exists(effis_folder):
+        raise ValueError('Effis folder does not exist!')
+
+    gdf = gpd.read_file(f'{effis_folder}/burned_areas.gpkg')
+
+    matches = gdf[gdf.geometry.contains(poi)]
+
+    if matches.empty:
+        raise ValueError('No burned area polygon at POI!')
+
+    return matches.iloc[0]
+
+
+def get_polygon_bbox(polygon: pd.Series):
+    # TODO: needs documentation
+    # TODO: needs error handling
+    return polygon.geometry.bounds
+
+
+def rasterize_burned_areas(identifier: str, polygon: pd.Series, single_band_folder: str):
+    # TODO: needs documentation
+    # TODO: needs error handling
+    if not os.path.exists(single_band_folder):
+        raise ValueError('Single Band folder does not exist!')
+
+    with rasterio.open(f'{single_band_folder}/{identifier}_B2.tif') as src:
+        burned_area = rasterize(
+            shapes=[(polygon.geometry,1)],
+            out_shape=src.shape,
+            transform=src.transform,
+            fill=0,
+            dtype='uint8'
+        )
+
+        profile = src.profile.copy()
+        profile.update(
+            count=1,
+            dtype='uint8',
+            nodata=None,
+        )
+
+        with rasterio.open(f'{single_band_folder}/{identifier}_BURNED.tif', 'w', **profile) as dst:
+            dst.write(burned_area, 1)
+
+    return
+
+
+###################
+# .TIF Management #
+###################
 
 def get_download_urls(identifier:str, bands: list, image: ee.Image, scale, roi, single_band_folder: str):
     # TODO: needs documentation
@@ -189,7 +285,7 @@ def create_multiband_tiff(identifier: str, bands: list, single_band_folder: str,
     if not os.path.exists(multiband_folder):
         os.makedirs(multiband_folder)
 
-    with rasterio.open(input_files[0][0]) as src0:
+    with rasterio.open(input_files[1][0]) as src0:
         profile = src0.profile.copy()
 
         profile.update(driver='GTiff', count=len(input_files))
@@ -223,27 +319,62 @@ def extract_numpy_array(identifier: str, multiband_folder: str, numpy_folder: st
 
     return data
 
+########
+# Main #
+########
 
 def main():
+
+    ##### DATA LOCATIONS #####
+
     # TODO: check if these paths still work later on
+    regions_of_interest_file = './regions_of_interest.json'
     single_band_dir = '../../data/wildfire_risk_estimation/raw//single_band_tif'
     multiband_dir = '../../data/wildfire_risk_estimation/raw/multiband_tif'
     numpy_dir = '../../data/wildfire_risk_estimation/raw/numpy'
+    effis_dir = '../../data/wildfire_risk_estimation/effis'
 
-    params = read_params_from_file('./regions_of_interest.json')
+    ##### EFFIS SETUP #####
+
+    effis_bbox = (-10, 35, 30, 60)  # West, South, East, North
+    effs_date_range = ("2026-01-01", "2026-12-31")  # Start, End
+
+    if not os.path.exists(f'{effis_dir}/burned_areas.gpkg'):
+        asyncio.run(
+            download_burned_area_shapes(
+                effis_folder=effis_dir,
+                bbox=effis_bbox,
+                start_date=effs_date_range[0],
+                end_date=effs_date_range[1],
+            )
+        )
+
+    ##### GOOGLE EARTH ENGINE STUFF
 
     init_earth_engine()
 
-    entry = params[0]
+    regions = read_params_from_file(regions_of_interest_file)
 
-    identifier = entry['Name']
-    fire_date = entry['Fire Date']
-    poi = ee.Geometry.Point(entry['POI']).buffer(entry['POI Buffer']).bounds()
-    scale = entry['Scale']
+    region = regions[0]
+
+    identifier = region['NAME']
+    poi = Point(region['LONGITUDE'], region['LATITUDE'])
+    scale = region['SCALE']
 
     bands = ['B2', 'B3', 'B4']
     # bands = ['B2', 'B3', 'B4', 'B5', 'B6', 'B7', 'B8', 'B8A', 'B9', 'B11', 'B12', 'NDVI', 'NDWI']
     max_cloud_percentage = 20
+
+    poi_polygon = find_poi_burned_area_polygon(
+        effis_folder=effis_dir,
+        poi=poi,
+    )
+
+    fire_date = poi_polygon['FIREDATE']
+
+    roi = ee.Geometry.Rectangle(
+        coords=get_polygon_bbox(poi_polygon)
+    )
 
     dates = get_previous_months(
         fire_date=fire_date,
@@ -251,9 +382,9 @@ def main():
     )
 
     image = get_sentinel_2_related_bands(
-        poi=poi,
+        roi=roi,
         max_cloud_percentage=max_cloud_percentage,
-        dates=dates
+        dates=dates # TODO: this currently uses only the final month
     )
 
     get_download_urls(
@@ -261,13 +392,21 @@ def main():
         bands=bands,
         image=image,
         scale=scale,
-        roi=poi,
+        roi=roi,
         single_band_folder=single_band_dir
     )
 
     download_single_band_tif(
         single_band_folder=single_band_dir
     )
+
+    rasterize_burned_areas(
+        identifier=identifier,
+        polygon=poi_polygon,
+        single_band_folder=single_band_dir,
+    )
+
+    bands.insert(0,'BURNED')
 
     create_multiband_tiff(
         identifier=identifier,

@@ -1,9 +1,14 @@
 [
   {
-    "Name": "Athens",
-    "Fire Date": "2026-07-31",
-    "POI": [23.2538070, 38.1152021],
-    "POI Buffer": 20000,
-    "Scale": 30
+    "NAME": "Athens",
+    "LATITUDE": 38.15,
+    "LONGITUDE": 23.25,
+    "SCALE": 1000
+  },
+  {
+    "NAME": "Madrid",
+    "LATITUDE": 40.40,
+    "LONGITUDE": -4.5,
+    "SCALE": 1000
   }
 ]
