@@ -1,5 +1,6 @@
 import os
 import ee
+import glob
 import httpx
 import asyncio
 import rasterio
@@ -62,9 +63,9 @@ def get_monthly_intervals(regions:gpd.GeoDataFrame, months: int):
     regions['monthly_intervals'] = monthly_list
     return
 
-##############
-# Sentinel 2 #
-##############
+##############################
+# Single Band Image Creation #
+##############################
 
 def s2_cloud_mask_and_pixel_correction(image: ee.Image):
     # TODO: needs documentation, see GEE Sentinel 2 Product description.
@@ -82,7 +83,7 @@ def s2_cloud_mask_and_pixel_correction(image: ee.Image):
     return image.updateMask(mask).divide(10000)
 
 
-def get_sentinel_2_image(start_date:str, end_date:str, roi: ee.Geometry, max_cloud_percentage: int):
+def get_sentinel_2_bands(start_date:str, end_date:str, roi: ee.Geometry, max_cloud_percentage: int):
     # TODO: needs documentation
     # TODO: needs error handling
     collection = (
@@ -98,32 +99,92 @@ def get_sentinel_2_image(start_date:str, end_date:str, roi: ee.Geometry, max_clo
     return image
 
 
-def create_sentinel_dependent_image(regions: gpd.GeoDataFrame):
+###############################
+# Multiband Image Composition #
+###############################
+
+def create_multiband_images(regions: gpd.GeoDataFrame):
     # TODO: needs documentation
     # TODO: needs error handling
     max_cloud_percentage = 20
 
+    sen2_bands = ['B2', 'B3', 'B4', 'B5', 'B6', 'B7', 'B8', 'B8A', 'B9', 'B11', 'B12']
+
     image_list = []
 
-    # TODO: needs inner loop for each date range in regions.monthly_intervals
-    for region in regions.itertuples(index=False):
-        sentinel_bands = get_sentinel_2_image(
-            start_date=region.monthly_intervals[-1][0],
-            end_date=region.monthly_intervals[-1][1],
-            roi=region.roi,
-            max_cloud_percentage=max_cloud_percentage
-        )
+    for region in regions.itertuples():
+        # check which bands to create
+        do_sen2 = True if set(sen2_bands) & set(region.bands) else False
+        do_ndvi = 'NDVI' in region.bands
+        do_ndwi = 'NDWI' in region.bands
 
-        ndvi = sentinel_bands.normalizedDifference(['B8', 'B4']).rename('NDVI')
-        ndwi = sentinel_bands.normalizedDifference(['B3', 'B8']).rename('NDWI')
+        band_list = []
+        new_band_names = []
 
-        new_bands = ee.Image([ndvi, ndwi])
-        image = sentinel_bands.addBands(srcImg=new_bands, overwrite=True)
+        sen2_dependent = [do_ndvi, do_ndwi]
 
-        image_list.append(image)
+        ### put all monthly images in the inner loop ###
+        for start, end in region.monthly_intervals:
+            year_month = start[:7].replace('-','_')
 
+            if do_sen2 or any(sen2_dependent):
+                sen2 = get_sentinel_2_bands(
+                    start_date=start, end_date=end,
+                    roi=region.roi, max_cloud_percentage=max_cloud_percentage
+                )
+
+                ### put all sentinel 2 dependent bands here ###
+
+                if do_ndvi:
+                    ndvi = sen2.normalizedDifference(['B8', 'B4']).rename('NDVI')
+                    ndvi, names = rename_monthly_bands(bands=['NDVI'], image=ndvi, year_month=year_month)
+                    band_list.append(ndvi)
+                    new_band_names.extend(names)
+
+                if do_ndwi:
+                    ndwi = sen2.normalizedDifference(['B3', 'B8']).rename('NDWI')
+                    ndwi, names = rename_monthly_bands(bands=['NDWI'], image=ndwi, year_month=year_month)
+                    band_list.append(ndwi)
+                    new_band_names.extend(names)
+
+                ### end of sentinel 2 dependency ###
+
+                if do_sen2:
+                    requested_bands = [band for band in sen2_bands if band in region.bands]
+                    sen2, names = rename_monthly_bands(bands=requested_bands, image=sen2, year_month=year_month)
+                    band_list.append(sen2)
+                    new_band_names.extend(names)
+
+        ### end of monthly images ###
+
+        regions.at[region.Index, 'bands'] = new_band_names
+
+        ### put all one time images after this point ###
+
+
+        # combine all images into one multiband image
+        new_bands = ee.Image.cat(band_list)
+        image_list.append(new_bands)
     regions['image'] = image_list
     return
+
+
+def rename_monthly_bands(bands: list, image: ee.Image, year_month: str):
+    # TODO: needs documentation
+    # TODO: needs error handling
+
+    band_map = {
+        band: f'{band}_{year_month}'
+        for band in bands
+    }
+
+    image = image.select(
+        selectors=list(band_map.keys()),
+        names=list(band_map.values()),
+    )
+
+    return image, list(band_map.values())
+
 
 #########
 # EFFIS #
@@ -208,7 +269,14 @@ def rasterize_burned_areas(regions: gpd.GeoDataFrame, single_band_folder: str):
         raise ValueError('Single Band folder does not exist!')
 
     for region in regions.itertuples(index=False):
-        with rasterio.open(f'{single_band_folder}/{region.name}_B2.tif') as src:
+        reference_files = glob.glob(f'{single_band_folder}/{region.name}_*.tif')
+
+        if not reference_files:
+            raise FileNotFoundError(f'No reference file for region {region.name}!')
+
+        reference_file = sorted(reference_files)[0]
+
+        with rasterio.open(reference_file) as src:
             burned_area = rasterize(
                 shapes=[(region.polygon,1)],
                 out_shape=src.shape,
@@ -249,8 +317,11 @@ def get_download_urls(regions:gpd.GeoDataFrame, single_band_folder: str):
 
     for region in regions.itertuples(index=False):
 
+        if not region.bands:
+            continue
+
         proj_info = (
-            region.image.select('B2').projection()
+            region.image.select(region.bands[0]).projection()
             .atScale(meters=region.scale).getInfo()
         )
 
@@ -440,8 +511,7 @@ def main():
         months=5
     )
 
-    # TODO: still uses only the last month before the fire
-    create_sentinel_dependent_image(
+    create_multiband_images(
         regions=regions,
     )
 
