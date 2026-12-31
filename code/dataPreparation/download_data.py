@@ -9,8 +9,10 @@ import numpy as np
 import pandas as pd
 import geopandas as gpd
 
+from rasterio.io import MemoryFile
 from rasterio.features import rasterize
 from effis_client import fetch_perimeters, MODIS_LAYER, EFFIS_WFS_URL
+
 
 
 #############
@@ -62,6 +64,32 @@ def get_monthly_intervals(regions:gpd.GeoDataFrame, months: int):
 
     regions['monthly_intervals'] = monthly_list
     return
+
+
+def translate_band_name(name:str):
+    # TODO: needs documentation
+    # TODO: needs error handling
+    sen2_dict = {
+        'B1': 'Aerosols',
+        'B2': 'Blue',
+        'B3': 'Green',
+        'B4': 'Red',
+        'B5': 'Red Edge 1',
+        'B6': 'Red Edge 2',
+        'B7': 'Red Edge 3',
+        'B8': 'NIR',
+        'B8A': 'Red Edge 4',
+        'B9': 'Water Vapor',
+        'B11': 'SWIR 1',
+        'B12': 'SWIR 2',
+    }
+    band, *suffix = name.split('_')
+    translated = sen2_dict.get(band,band)
+
+    if suffix:
+        translated = translated + '_' + '_'.join(suffix)
+
+    return translated
 
 ##############################
 # Single Band Image Creation #
@@ -382,34 +410,21 @@ def download_single_band_tif(single_band_folder: str):
 
         output_path = f'{single_band_folder}/{row.identifier}.tif'
 
-        with open(output_path, 'wb') as file:
-            file.write(response.content)
+        # write response to TIF and set NoData=None
+        with MemoryFile(response.content) as memfile:
+            with memfile.open() as src:
+                profile = src.profile.copy()
+                profile.update(nodata=None)
+                with rasterio.open(output_path, 'w', **profile) as dst:
+                    dst.write(src.read())
     return
 
 
 def create_multiband_tiff(regions: gpd.GeoDataFrame, single_band_folder: str, multiband_folder: str):
     # TODO: needs documentation
     # TODO: needs error handling
-    sentinel_2_translator = {
-        'B1': 'Aerosols',
-        'B2': 'Blue',
-        'B3': 'Green',
-        'B4': 'Red',
-        'B5': 'Red Edge 1',
-        'B6': 'Red Edge 2',
-        'B7': 'Red Edge 3',
-        'B8': 'NIR',
-        'B8A': 'Red Edge 4',
-        'B9': 'Water Vapor',
-        'B11': 'SWIR 1',
-        'B12': 'SWIR 2',
-    }
-
     for region in regions.itertuples(index=False):
-        band_names = [
-            sentinel_2_translator[name] if name in sentinel_2_translator else name
-            for name in region.bands
-        ]
+        band_names = [translate_band_name(name) for name in region.bands]
 
         input_files = [
             (f'{single_band_folder}/{region.name}_{region.bands[i]}.tif', band_names[i])
@@ -422,10 +437,15 @@ def create_multiband_tiff(regions: gpd.GeoDataFrame, single_band_folder: str, mu
         if not os.path.exists(multiband_folder):
             os.makedirs(multiband_folder)
 
-        with rasterio.open(input_files[1][0]) as src0:
+        if input_files[0][1] == 'BURNED' and len(input_files) > 1:
+            reference_file = input_files[1][0]
+        else:
+            reference_file = input_files[0][0]
+
+        with rasterio.open(reference_file) as src0:
             profile = src0.profile.copy()
 
-            profile.update(driver='GTiff', count=len(input_files))
+            profile.update(driver='GTiff', count=len(input_files), nodata=None)
 
             with rasterio.open(output_path, 'w', **profile) as dst:
                 for i, (band_file, band_name) in enumerate(input_files, start=1):
