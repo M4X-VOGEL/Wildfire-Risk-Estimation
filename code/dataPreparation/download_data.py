@@ -127,6 +127,65 @@ def get_sentinel_2_bands(start_date:str, end_date:str, roi: ee.Geometry, max_clo
     return image
 
 
+def get_elevation_bands(do_elevation: bool, do_slope: bool, do_aspect: bool):
+    # TODO: needs documentation
+    # TODO: needs error handling
+    elevation = ee.Image('USGS/SRTMGL1_003').select('elevation')
+
+    bands = []
+    names = ['ELEVATION', 'SLOPE', 'ASPECT']
+
+    if do_elevation:
+        bands.append(elevation.rename(names[0]))
+
+    if do_slope:
+        slope = ee.Terrain.slope(elevation)
+        bands.append(slope.rename(names[1]))
+
+    if do_aspect:
+        aspect = ee.Terrain.aspect(elevation)
+        bands.append(aspect.rename(names[2]))
+
+    return bands, names
+
+
+def get_land_cover_bands(roi: ee.Geometry, fire_date: pd.Timestamp):
+    # TODO: needs documentation
+    # TODO: needs error handling
+    fire_date= fire_date.replace(hour=0, minute=0, second=0, microsecond=0)
+    start_date = fire_date - pd.Timedelta(days=30)
+    end_date = fire_date.isoformat()
+    start_date = start_date.isoformat()
+
+    probability_bands = [
+        'water',
+        'trees',
+        'grass',
+        'flooded_vegetation',
+        'crops',
+        'shrub_and_scrub',
+        'built',
+        'bare',
+        'snow_and_ice',
+    ]
+
+    # This uses only the label band containing the most probable LC class
+    # to get the probability bands select probability_bands and rename all bands accordingly
+    image = (
+        ee.ImageCollection('GOOGLE/DYNAMICWORLD/V1')
+        .filterDate(start=start_date, end=end_date)
+        .filterBounds(geometry=roi)
+        .sort(prop='system:time_start', ascending=False)
+        .first()
+        .select('label')
+        .clip(roi)
+    )
+
+    new_names = ['LAND_COVER']
+
+    return image.rename(new_names), new_names
+
+
 ###############################
 # Multiband Image Composition #
 ###############################
@@ -145,6 +204,10 @@ def create_multiband_images(regions: gpd.GeoDataFrame):
         do_sen2 = True if set(sen2_bands) & set(region.bands) else False
         do_ndvi = 'NDVI' in region.bands
         do_ndwi = 'NDWI' in region.bands
+        do_elevation = 'ELEVATION' in region.bands
+        do_slope = 'SLOPE' in region.bands
+        do_aspect = 'ASPECT' in region.bands
+        do_land_cover = 'LAND_COVER' in region.bands
 
         band_list = []
         new_band_names = []
@@ -185,10 +248,21 @@ def create_multiband_images(regions: gpd.GeoDataFrame):
 
         ### end of monthly images ###
 
-        regions.at[region.Index, 'bands'] = new_band_names
-
         ### put all one time images after this point ###
 
+        elevation_bands, names = get_elevation_bands(do_elevation=do_elevation, do_slope=do_slope, do_aspect=do_aspect)
+        band_list.extend(elevation_bands)
+        new_band_names.extend(names)
+
+        if do_land_cover:
+            # if using all 9 probability bands instead of label change to band_list.extend()
+            land_cover, names = get_land_cover_bands(roi=region.roi, fire_date=region.fire_date)
+            band_list.append(land_cover)
+            new_band_names.extend(names)
+
+        ### End of one time images ###
+
+        regions.at[region.Index, 'bands'] = new_band_names
 
         # combine all images into one multiband image
         new_bands = ee.Image.cat(band_list)
@@ -392,31 +466,81 @@ def get_download_urls(regions:gpd.GeoDataFrame, single_band_folder: str):
 def download_single_band_tif(single_band_folder: str):
     # TODO: needs documentation
     # TODO: needs Error handling
+    max_url_age = 12
+    csv_path = f'{single_band_folder}/URL_List.csv'
+
     if not os.path.exists(single_band_folder):
         raise ValueError('Single band folder does not exist!')
     if not os.path.exists(f'{single_band_folder}/URL_List.csv'):
         raise ValueError('URL_List.csv does not exist!')
 
-    df = pd.read_csv(f'{single_band_folder}/URL_List.csv')
+    df = pd.read_csv(csv_path)
 
-    for row in df.itertuples(index=False):
+    df['LatestUpdate'] = pd.to_datetime(df['LatestUpdate'])
+    max_age = pd.Timestamp.now() - pd.Timedelta(hours=max_url_age)
+    valid_df = df[df['LatestUpdate'] > max_age]
+    old_df = df[df['LatestUpdate'] <= max_age]
 
-        response = requests.get(str(row.URLs))
+    failed_downloads = [
+        {
+            'identifier': row.identifier,
+            'reason': 'URL expired',
+            'response_code': None,
+            'error': {'message': f'URL older than {max_url_age} hours'},
+        }
+        for row in old_df.itertuples(index=False)
+    ]
 
-        if response.status_code != 200:
-            print(f'download failed for {row.identifier}!')
-            print(response.text)
-            response.raise_for_status()
-
+    for row in valid_df.itertuples(index=False):
         output_path = f'{single_band_folder}/{row.identifier}.tif'
 
-        # write response to TIF and set NoData=None
-        with MemoryFile(response.content) as memfile:
-            with memfile.open() as src:
-                profile = src.profile.copy()
-                profile.update(nodata=None)
-                with rasterio.open(output_path, 'w', **profile) as dst:
-                    dst.write(src.read())
+        try:
+            response = requests.get(str(row.URLs))
+
+            if response.status_code != 200:
+                try:
+                    error = response.json().get('error', {})
+                except ValueError:
+                    error = {'message': response.text[:500]}
+
+                failed_downloads.append({
+                    'identifier': row.identifier,
+                    'reason': 'Failed Download',
+                    'response_code': response.status_code,
+                    'error': error,
+                })
+                continue
+
+
+            # write response to TIF and set NoData=None
+            with MemoryFile(response.content) as memfile:
+                with memfile.open() as src:
+                    profile = src.profile.copy()
+                    profile.update(nodata=None)
+                    with rasterio.open(output_path, 'w', **profile) as dst:
+                        dst.write(src.read())
+
+        except Exception as e:
+            failed_downloads.append({
+                'identifier': row.identifier,
+                'reason': 'Exception',
+                'response_code': None,
+                'error': {'message': str(e)},
+            })
+            continue
+
+    failed_downloads = pd.DataFrame(failed_downloads, columns=['identifier', 'reason', 'response_code', 'error'])
+
+    if not failed_downloads.empty:
+        # Log all Failed Downloads
+        failed_downloads.to_csv(f'{single_band_folder}/Failed_Downloads.csv', index=False)
+        print(f'{len(failed_downloads)} Failed Downloads: Info was saved to {single_band_folder}/Failed_Downloads.csv')
+        if not old_df.empty:
+            print(f'{len(old_df)} out of {len(failed_downloads)} removed because they were older than {max_url_age} hours!')
+
+        # drop all invalid Entries from URL_List.csv
+        df = valid_df[~valid_df['identifier'].isin(failed_downloads['identifier'])]
+        df.to_csv(csv_path, index=False)
     return
 
 
@@ -493,9 +617,9 @@ def main():
     effis_dir = '../../data/wildfire_risk_estimation/effis'
 
     ##### bands to get TIFs and NumPy data for #####
-    bands = ['B2', 'B3', 'B4', 'NDVI']
+    bands = ['ELEVATION', 'SLOPE', 'ASPECT', 'LAND_COVER']
     ## currently available bands #####
-    ## ['B2', 'B3', 'B4', 'B5', 'B6', 'B7', 'B8', 'B8A', 'B9', 'B11', 'B12', 'NDVI', 'NDWI']
+    ## ['B2', 'B3', 'B4', 'B5', 'B6', 'B7', 'B8', 'B8A', 'B9', 'B11', 'B12', 'NDVI', 'NDWI', 'ELEVATION', 'SLOPE', 'ASPECT', 'LAND_COVER']
 
     ##### EFFIS SETUP #####
 
