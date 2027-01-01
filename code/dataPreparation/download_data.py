@@ -133,18 +133,21 @@ def get_elevation_bands(do_elevation: bool, do_slope: bool, do_aspect: bool):
     elevation = ee.Image('USGS/SRTMGL1_003').select('elevation')
 
     bands = []
-    names = ['ELEVATION', 'SLOPE', 'ASPECT']
+    names = []
 
     if do_elevation:
-        bands.append(elevation.rename(names[0]))
+        bands.append(elevation.rename('ELEVATION'))
+        names.append('ELEVATION')
 
     if do_slope:
         slope = ee.Terrain.slope(elevation)
-        bands.append(slope.rename(names[1]))
+        bands.append(slope.rename('SLOPE'))
+        names.append('SLOPE')
 
     if do_aspect:
         aspect = ee.Terrain.aspect(elevation)
-        bands.append(aspect.rename(names[2]))
+        bands.append(aspect.rename('ASPECT'))
+        names.append('ASPECT')
 
     return bands, names
 
@@ -371,7 +374,7 @@ def rasterize_burned_areas(regions: gpd.GeoDataFrame, single_band_folder: str):
         raise ValueError('Single Band folder does not exist!')
 
     for region in regions.itertuples(index=False):
-        reference_files = glob.glob(f'{single_band_folder}/{region.name}_*.tif')
+        reference_files = glob.glob(f'{single_band_folder}/{region.name}_{region.bands[0]}*.tif')
 
         if not reference_files:
             raise FileNotFoundError(f'No reference file for region {region.name}!')
@@ -617,7 +620,7 @@ def main():
     effis_dir = '../../data/wildfire_risk_estimation/effis'
 
     ##### bands to get TIFs and NumPy data for #####
-    bands = ['ELEVATION', 'SLOPE', 'ASPECT', 'LAND_COVER']
+    bands = ['B2', 'B3', 'B4']
     ## currently available bands #####
     ## ['B2', 'B3', 'B4', 'B5', 'B6', 'B7', 'B8', 'B8A', 'B9', 'B11', 'B12', 'NDVI', 'NDWI', 'ELEVATION', 'SLOPE', 'ASPECT', 'LAND_COVER']
 
